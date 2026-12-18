@@ -9,10 +9,13 @@
 и ошибок выполняется и обосновывается в notebooks/EDA.ipynb.
 
 Запуск из корня репозитория: python src/load_data.py
+Чтобы воспроизвести числа из ноутбуков, нужен тот же срез данных:
+python src/load_data.py --end 2026-11-09
 """
 
 from __future__ import annotations
 
+import argparse
 import time
 from pathlib import Path
 
@@ -98,6 +101,10 @@ def fetch_yahoo_close(ticker: str, column: str, start: str = START_DATE) -> pd.D
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Загрузка сырых данных проекта")
+    parser.add_argument("--end", help="последний день среза в формате ГГГГ-ММ-ДД (по умолчанию — все доступные данные)")
+    args = parser.parse_args()
+
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     frames = {
         "btcusdt_1d": fetch_binance_daily("BTCUSDT"),
@@ -107,6 +114,8 @@ def main() -> None:
         "dxy": fetch_yahoo_close("DX-Y.NYB", "dxy_close"),
     }
     for name, frame in frames.items():
+        if args.end:
+            frame = frame[frame["date"] <= args.end]
         path = RAW_DIR / f"{name}.csv"
         frame.to_csv(path, index=False)
         print(f"{name:12s} {len(frame):5d} строк  "
