@@ -129,7 +129,7 @@ def build_dataset(asset: str, start: str = SAMPLE_START) -> pd.DataFrame:
     Целевые переменные дня d:
       target_ret — лог-доходность close(d) / close(d-1);
       target_up  — 1, если доходность положительна;
-      target_vol — логарифм дневного размаха ln(high / low), оценка волатильности дня.
+      target_vol — ln(ln(high / low)), логарифм дневного размаха ln(high / low): оценка волатильности дня.
     """
     other_asset = "ETH" if asset == "BTC" else "BTC"
     candles, other = load_candles(asset), load_candles(other_asset)
