@@ -37,6 +37,14 @@ FEATURE_GROUPS = {
     "calendar": ["is_weekend"] + [f"dow_{k}" for k in range(1, 7)],
 }
 ALL_FEATURES = [name for group in FEATURE_GROUPS.values() for name in group]
+# Признаки, которые считаются только по свечам самого актива и по дате.
+# Их использует модель сервиса: для прогноза ей достаточно истории свечей.
+CANDLE_GROUPS = ("lags", "momentum", "har", "vol_extra", "volume", "calendar")
+# Минимальная длина истории свечей для прогноза. Самое длинное скользящее окно — 50 дней,
+# но RSI и MACD считаются экспоненциальным сглаживанием и зависят от начальной точки:
+# при 60 днях истории RSI отличается от значения на полной истории на 0.3 стандартного
+# отклонения, при 200 днях — не более чем на 1e-5. Проверка — в tests сервиса.
+MIN_HISTORY_DAYS = 200
 
 
 def features_of(*groups: str) -> list[str]:
@@ -74,17 +82,17 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return 100 - 100 / (1 + gain / loss)
 
 
-def _known_at_close(candles: pd.DataFrame, other: pd.DataFrame, external: pd.DataFrame) -> pd.DataFrame:
-    """Признаки, известные к закрытию дня t (индекс — день t)."""
+def candle_features(candles: pd.DataFrame) -> pd.DataFrame:
+    """Признаки по свечам самого актива, известные к закрытию дня t (индекс — день t).
+
+    Нужны столбцы open, high, low, close, quote_volume, taker_buy_quote.
+    """
     close = candles["close"]
     log_close = np.log(close)
     ret = log_close.diff()
     log_range = np.log(np.log(candles["high"] / candles["low"]))
     log_volume = np.log(candles["quote_volume"])
     macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
-    other_ret = np.log(other["close"]).diff()
-    other_log_range = np.log(np.log(other["high"] / other["low"]))
-    sp500_ret = np.log(external["sp500"]).diff()
 
     data = pd.DataFrame(index=candles.index)
     for k in range(1, 8):
@@ -108,7 +116,42 @@ def _known_at_close(candles: pd.DataFrame, other: pd.DataFrame, external: pd.Dat
 
     data["volume_z30"] = (log_volume - log_volume.rolling(30).mean()) / log_volume.rolling(30).std()
     data["taker_buy_share"] = candles["taker_buy_quote"] / candles["quote_volume"]
+    return data
 
+
+def date_features(dates: pd.DatetimeIndex, asset: str) -> pd.DataFrame:
+    """Признаки, известные заранее по дате прогноза: календарь и период нулевой комиссии."""
+    data = pd.DataFrame(index=dates)
+    zero_fee = (dates >= ZERO_FEE_PERIOD[0]) & (dates <= ZERO_FEE_PERIOD[1])
+    data["zero_fee"] = float(asset == "BTC") * zero_fee
+    data["is_weekend"] = (dates.day_of_week >= 5).astype(float)
+    for k in range(1, 7):
+        data[f"dow_{k}"] = (dates.day_of_week == k).astype(float)
+    return data
+
+
+def forecast_features(candles: pd.DataFrame, asset: str) -> pd.Series:
+    """Признаки для прогноза на день, следующий за последней свечой.
+
+    candles — дневные свечи актива без пропусков дат, от старых к новым,
+    не короче MIN_HISTORY_DAYS. Возвращает признаки групп CANDLE_GROUPS
+    в том же виде, в каком они попадают в обучающую выборку build_dataset.
+    """
+    target_date = candles.index[-1] + pd.Timedelta(days=1)
+    row = candle_features(candles).iloc[-1]
+    calendar = date_features(pd.DatetimeIndex([target_date]), asset).iloc[0]
+    features = pd.concat([row, calendar])
+    features.name = target_date
+    return features[features_of(*CANDLE_GROUPS)]
+
+
+def _known_at_close(candles: pd.DataFrame, other: pd.DataFrame, external: pd.DataFrame) -> pd.DataFrame:
+    """Все признаки, известные к закрытию дня t (индекс — день t)."""
+    other_ret = np.log(other["close"]).diff()
+    other_log_range = np.log(np.log(other["high"] / other["low"]))
+    sp500_ret = np.log(external["sp500"]).diff()
+
+    data = candle_features(candles)
     data["other_ret_1"] = other_ret
     data["other_lr_1"] = other_log_range
     data["other_lr_7"] = other_log_range.rolling(7).mean()
@@ -136,12 +179,7 @@ def build_dataset(asset: str, start: str = SAMPLE_START) -> pd.DataFrame:
     external = load_external(candles.index)
 
     data = _known_at_close(candles, other, external).shift(1)
-
-    zero_fee = (data.index >= ZERO_FEE_PERIOD[0]) & (data.index <= ZERO_FEE_PERIOD[1])
-    data["zero_fee"] = float(asset == "BTC") * zero_fee
-    data["is_weekend"] = (data.index.day_of_week >= 5).astype(float)
-    for k in range(1, 7):
-        data[f"dow_{k}"] = (data.index.day_of_week == k).astype(float)
+    data = data.join(date_features(data.index, asset))
 
     ret = np.log(candles["close"]).diff()
     data["target_ret"] = ret
